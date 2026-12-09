@@ -12,7 +12,8 @@ from pydantic_ai.models.function import FunctionModel
 from app import agent as agent_module
 from app import gate
 
-HIT = {"page_id": "lec02-main-p052", "lecture": 2, "page": 52, "content": "元の重みは固定し、差分だけを学習する"}
+HIT = {"page_id": "lec02-main-p052", "document_id": "lec02-main",
+       "lecture": 2, "page": 52, "content": "元の重みは固定し、差分だけを学習する"}
 CASE = {"id": "lec02-lora", "question": "LoRAは何を固定しますか？", "expect_lecture": 2}
 
 
@@ -30,8 +31,12 @@ def test_citation_rule():
     searched, pages = ["search_materials"], {(2, 52)}
     assert gate.check_answer("元の重みは固定します（第2回・PDF p.52）", searched, [], 2, pages)["citation"]
     assert gate.check_answer("第2回 PDF p.51, p.52 を参照", searched, [], 2, pages)["expected_lecture"]
+    assert not gate.check_answer("第2回 PDF p.51, p.52 を参照", searched, [], 2, pages)["citation_pages"]
+    assert gate.check_answer("第2回・PDF p.52", searched, [], 2, pages)["citation_pages"]
+    assert not gate.check_answer("第2回・PDF p.53", searched, [], 2, pages)["citation_pages"]
+    assert not gate.check_answer("第3回・PDF p.52", searched, [], 2, pages)["citation_pages"]
     checks = gate.check_answer("元の重みは固定します。", searched, [], 2, pages)
-    assert not checks["citation"] and not checks["expected_lecture"]
+    assert not checks["citation"] and not checks["citation_pages"] and not checks["expected_lecture"]
     assert not gate.check_answer("（第3回・PDF p.12）", searched, [], 2, pages)["expected_lecture"]
 
 
@@ -54,6 +59,8 @@ def test_case_result_can_be_saved_as_json(monkeypatch):
     r = gate.run_case(agent_module.agent, CASE, fake_model("元の重みは固定します（第2回・PDF p.52）"))
     assert r["cost_usd"] == 0.000123
     metrics = gate.summarize([[r], [r]])
+    assert metrics["citation_pages_rate"] == 1
+    assert metrics["citation_pages_rate_std"] == 0
     assert metrics["latency_sec_median"] <= metrics["latency_sec_max"]
     json.dumps({"rounds": [[r]], "metrics": metrics})
 
@@ -63,6 +70,28 @@ def test_case_fails_without_citation(monkeypatch):
     r = gate.run_case(agent_module.agent, CASE, fake_model("元の重みは固定します。"))
     assert not r["passed"]
     assert not r["checks"]["citation"] and r["checks"]["searched"]
+
+
+def test_case_fails_with_unretrieved_citation(monkeypatch):
+    monkeypatch.setattr("app.retrieval.search", lambda *args, **kwargs: [HIT])
+    r = gate.run_case(agent_module.agent, CASE, fake_model("元の重みは固定します（第2回・PDF p.53）"))
+    assert not r["passed"]
+    assert r["checks"]["citation"] and not r["checks"]["citation_pages"]
+    assert gate.summarize([[r]])["citation_pages_rate"] == 0
+
+
+def test_summary_displays_citation_page_pass_rate(capsys):
+    gate.print_summary({
+        "pass_rate": 0,
+        "citation_rate": 1,
+        "citation_pages_rate": 0,
+        "search_error_rate": 0,
+        "requests_per_question": 2,
+        "latency_sec": 1,
+        "latency_sec_median": 1,
+        "latency_sec_max": 1,
+    }, None)
+    assert "出典ページ合格率: 0.00" in capsys.readouterr().out
 
 
 def test_search_error_is_detected(monkeypatch):

@@ -32,9 +32,18 @@ BASELINE = ROOT / "data" / "eval" / "lec08_baseline.json"
 MLFLOW_DIR = ROOT / ".cache" / "mlflow"
 EXPERIMENT = "lec08-gate"
 
-# 回答の中の出典「第N回・PDF p.N」。N（回）を取り出す
-CITATION = re.compile(r"第\s*(\d+)\s*回\s*[・･、,]?\s*PDF\s*p\.?\s*\d+")
-CHECK_NAMES = {"citation": "出典", "searched": "検索", "no_search_error": "検索エラーなし", "expected_lecture": "根拠の回"}
+# 回答の中の出典「第N回・PDF p.N」。同じ回の p.N, p.N の列挙にも対応する
+CITATION = re.compile(
+    r"第\s*(\d+)\s*回\s*[・･、,]?\s*PDF\s*p\.?\s*(\d+)"
+    r"((?:\s*[,、]\s*p\.?\s*\d+)*)"
+)
+CHECK_NAMES = {
+    "citation": "出典",
+    "citation_pages": "出典ページ",
+    "searched": "検索",
+    "no_search_error": "検索エラーなし",
+    "expected_lecture": "根拠の回",
+}
 
 # 答えを決めるもの（モデル・指示・参照データ・行動・物差し）と、run に記録する項目の対応
 CATEGORIES = {
@@ -156,13 +165,21 @@ def check_answer(answer: str, called: list[str], search_errors: list[str], expec
 
     retrieved は、検索で取得したページの (回, ページ) の集まり。例: {(2, 51), (2, 52)}
     """
-    cited = {int(n) for n in CITATION.findall(answer)}
-    # TODO(第8回 宿題・実装): 回答に書いたページが retrieved に含まれるかを確かめるルールを足そう
+    citations = set()
+    for match in CITATION.finditer(answer):
+        lecture, page, additional_pages = match.groups()
+        lecture = int(lecture)
+        citations.add((lecture, int(page)))
+        citations.update(
+            (lecture, int(additional_page))
+            for additional_page in re.findall(r"p\.?\s*(\d+)", additional_pages)
+        )
     return {
-        "citation": bool(cited),
+        "citation": bool(citations),
+        "citation_pages": bool(citations) and citations <= retrieved,
         "searched": "search_materials" in called,
         "no_search_error": not search_errors,
-        "expected_lecture": expect_lecture in cited,
+        "expected_lecture": expect_lecture in {lecture for lecture, _ in citations},
     }
 
 
@@ -246,6 +263,7 @@ def summarize(rounds: list[list[dict]]) -> dict:
     metrics = {
         "pass_rate": statistics.mean(r["passed"] for r in flat),
         "citation_rate": rate("citation"),
+        "citation_pages_rate": rate("citation_pages"),
         "expected_lecture_rate": rate("expected_lecture"),
         "search_error_rate": 1 - rate("no_search_error"),
         "requests_per_question": per_question("requests"),
@@ -262,8 +280,9 @@ def summarize(rounds: list[list[dict]]) -> dict:
         metrics["cost_usd"] = sum(costs)
     if len(rounds) > 1:
         # 回ごとの値のばらつき（標準偏差）。1回の点数ではなく、分布で記録する
-        for key in ("pass_rate", "citation_rate"):
-            per_round = [statistics.mean(r["passed"] if key == "pass_rate" else r["checks"]["citation"]
+        for key in ("pass_rate", "citation_rate", "citation_pages_rate"):
+            check = {"citation_rate": "citation", "citation_pages_rate": "citation_pages"}.get(key)
+            per_round = [statistics.mean(r["passed"] if check is None else r["checks"][check]
                                          for r in one_round) for one_round in rounds]
             metrics[f"{key}_std"] = statistics.stdev(per_round)
     return metrics
@@ -272,6 +291,7 @@ def summarize(rounds: list[list[dict]]) -> dict:
 def print_summary(metrics: dict, baseline: dict | None) -> None:
     print("[集計]")
     labels = [("pass_rate", "退行ケースの合格率"), ("citation_rate", "出典付与率"),
+              ("citation_pages_rate", "出典ページ合格率"),
               ("search_error_rate", "検索エラーの割合"), ("requests_per_question", "1回の質問のモデル応答")]
     for key, label in labels:
         value = metrics[key]
